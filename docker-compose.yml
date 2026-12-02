@@ -1,0 +1,9 @@
+services:
+  ropeyard:
+    build: .
+    ports:
+      - "12822:12840"
+    volumes:
+      - ./data:/data
+    environment:
+      ROPEYARD_DB: /data/ropeyard.db
