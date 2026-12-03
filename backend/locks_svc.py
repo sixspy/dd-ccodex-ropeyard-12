@@ -2,10 +2,26 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 from datetime import datetime, timezone
 
 from backend.db import row_dict, rows_dict
 from backend.rules import RuleError
+
+# ropeyard-12：进程内锁注册表（按 lock_key 复用 RLock）。
+# 数据库 yard_locks 行锁负责跨连接/跨进程互斥，进程内 RLock 负责把同一服务进程
+# （FastAPI 线程池共用单条 sqlite 连接）上的争用临界区串行化，避免游标交错。
+_PROCESS_LOCKS: dict[str, threading.RLock] = {}
+_PROCESS_LOCKS_GUARD = threading.Lock()
+
+
+def process_lock(lock_key: str) -> threading.RLock:
+    with _PROCESS_LOCKS_GUARD:
+        lk = _PROCESS_LOCKS.get(lock_key)
+        if lk is None:
+            lk = threading.RLock()
+            _PROCESS_LOCKS[lock_key] = lk
+        return lk
 
 
 def _now() -> str:
@@ -19,10 +35,20 @@ def acquire(conn: sqlite3.Connection, lock_key: str, holder: str, reason: str) -
         if row and row["holder"] != holder:
             raise RuleError(f"锁被占用: {lock_key} / {row['holder']}")
         return row  # type: ignore[return-value]
-    conn.execute(
-        "INSERT INTO yard_locks(lock_key,holder,reason,created_at) VALUES(?,?,?,?)",
-        (lock_key, holder, reason, _now()),
-    )
+    try:
+        conn.execute(
+            "INSERT INTO yard_locks(lock_key,holder,reason,created_at) VALUES(?,?,?,?)",
+            (lock_key, holder, reason, _now()),
+        )
+    except sqlite3.IntegrityError as e:
+        # 并发双请求同时穿过上面的 SELECT 时，UNIQUE(lock_key) 是最终仲裁；
+        # 必须翻译成业务拒绝（400），不能让败方漏成 500。
+        raced = conn.execute(
+            "SELECT * FROM yard_locks WHERE lock_key=?", (lock_key,)
+        ).fetchone()
+        raced_row = row_dict(raced) if raced else None
+        holder_now = (raced_row or {}).get("holder", "其他请求")
+        raise RuleError(f"锁被占用: {lock_key} / {holder_now}") from e
     return row_dict(conn.execute("SELECT * FROM yard_locks WHERE lock_key=?", (lock_key,)).fetchone())  # type: ignore[return-value]
 
 

@@ -38,6 +38,34 @@ def get_run(conn: sqlite3.Connection, run_id: int) -> dict | None:
     return row_dict(conn.execute("SELECT * FROM twist_runs WHERE id=?", (run_id,)).fetchone())
 
 
+def get_close_stamp(conn: sqlite3.Connection, run_id: int) -> dict | None:
+    """读取机次结批戳（closed / closed_at / status 三列对齐）。
+
+    ropeyard-12：影子破断检升正与机次结批必须以同一结批戳为准，
+    本函数是捻绳机次服务对外提供的唯一结批戳读取口。
+    """
+    return row_dict(
+        conn.execute(
+            "SELECT id, run_code, status, closed, closed_at FROM twist_runs WHERE id=?",
+            (run_id,),
+        ).fetchone()
+    )
+
+
+def assert_run_close_stamp(conn: sqlite3.Connection, run_id: int) -> dict:
+    """甲口径结批联查：影子升正必须在同一数据库事务/机次锁临界区内调用本闸。
+
+    结批戳要求 closed=1 且 closed_at 非空（与 close_run 原子落库的戳一致）。
+    机次不存在或戳未落地一律 RuleError；调用方须整笔回滚，正式检定区零新增。
+    """
+    run = get_run(conn, run_id)
+    if not run:
+        raise RuleError("机次不存在")
+    if not int(run.get("closed") or 0) or not str(run.get("closed_at") or "").strip():
+        raise RuleError("机次未结批，禁止影子破断检升正")
+    return run
+
+
 def list_readings(conn: sqlite3.Connection, run_id: int) -> list[dict]:
     return rows_dict(
         conn.execute(
@@ -175,15 +203,22 @@ def close_run(conn: sqlite3.Connection, run_id: int, actor: str) -> dict:
     key = locks_svc.run_lock_key(run_id)
     locks_svc.acquire(conn, key, actor, "机次结批")
     try:
+        # 与影子升正共用同一把 twist-run 锁：锁临界区内重读结批戳，
+        # 保证「结批戳落库」与「影子升正联查」不错位、不交错。
+        fresh = get_run(conn, run_id)
+        if fresh is None:
+            raise RuleError("机次不存在")
+        if int(fresh["closed"]):
+            return fresh
         conn.execute(
             "UPDATE twist_runs SET closed=1, status=?, closed_at=?, operator=? WHERE id=?",
             ("已结批", _now(), actor, run_id),
         )
         conn.execute(
             "UPDATE machines SET status=? WHERE id=?",
-            ("空闲", run["machine_id"]),
+            ("空闲", fresh["machine_id"]),
         )
-        audit_svc.write(conn, actor, "close_run", run["run_code"], f"readings={len(readings)}")
+        audit_svc.write(conn, actor, "close_run", fresh["run_code"], f"readings={len(readings)}")
     finally:
         locks_svc.release(conn, key, actor)
     return get_run(conn, run_id)  # type: ignore[return-value]

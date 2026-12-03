@@ -37,6 +37,12 @@ FRONTEND = ROOT / "frontend"
 app = FastAPI(title="缆绳捻制台", version="1.0.0")
 _conn: sqlite3.Connection | None = None
 
+# ropeyard-12：影子破断检升正写口的进程内串行闸（锁原语集中在 locks_svc）。
+# FastAPI 同步端点跑在线程池，而全进程共用一条 sqlite 连接；并发双升正会交错驱动
+# 同一连接（曾出现 yard_locks UNIQUE 漏成 500）。用进程内 RLock 把「升正服务 + 提交」
+# 包成一个临界区，使令牌争用败方稳定得到业务 4xx，正式检定行数不被败方改动。
+PROOF_PROMOTE_PROCESS_LOCK = "proof-promote-write-port"
+
 
 def conn() -> sqlite3.Connection:
     global _conn
@@ -452,8 +458,9 @@ def api_proof_promote(
     x_token: str | None = Header(None),
 ):
     u = _user(authorization, x_token, write=True)
-    item = proof_svc.promote_shadow(conn(), test_id, u["username"])
-    conn().commit()
+    with locks_svc.process_lock(PROOF_PROMOTE_PROCESS_LOCK):
+        item = proof_svc.promote_shadow(conn(), test_id, u["username"])
+        conn().commit()
     return {"ok": True, "item": item}
 
 

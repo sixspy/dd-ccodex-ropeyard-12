@@ -41,14 +41,19 @@ const ViewProofDesk = {
         await this.reload();
       } catch (e) {
         this.$emit("msg", e.message);
+        await this.reload();
       }
+    },
+    promoteTitle(t) {
+      if (t.can_promote) return "机次已结批，结批戳同事务联查通过，可原子升正";
+      return t.promote_blocked || "机次未结批，禁止影子破断检升正";
     },
   },
   template: `
   <div>
     <div class="panel">
       <h2>破断检台</h2>
-      <p style="color:#9aadc2">正式路径须机次已结批；影子路径可先落草案，升正时再校验结批。</p>
+      <p style="color:#9aadc2">正式路径须机次已结批；影子路径可先落草案，升正写口在同一数据库事务内联查捻绳机次结批戳——未结批一律拒写，正式检定区零新增行。</p>
       <div class="row">
         <label>检定号<input v-model="form.test_code"/></label>
         <label>卷盘
@@ -78,13 +83,26 @@ const ViewProofDesk = {
         </tbody>
       </table>
       <h2 style="margin-top:14px">影子草案</h2>
+      <p style="color:#9aadc2">升正状态由服务端按「所属机次结批戳 + 卷盘是否已有正式检」联查投影；未结批影子不提供可升正入口。</p>
       <table>
-        <thead><tr><th>号</th><th>卷盘</th><th>等级</th><th></th></tr></thead>
+        <thead><tr><th>号</th><th>卷盘</th><th>所属机次 / 结批戳</th><th>等级</th><th>升正联查</th><th>操作</th></tr></thead>
         <tbody>
           <tr v-for="t in desk.shadow" :key="t.id">
-            <td>{{ t.test_code }}</td><td>{{ t.reel_id }}</td>
+            <td>{{ t.test_code }}</td>
+            <td>{{ t.reel_id }}</td>
+            <td>
+              {{ t.run_code || ('机次' + t.run_id) }}
+              <span class="tag" :class="t.run_closed ? 'ok' : 'bad'">{{ t.run_closed ? '已结批' : '未结批' }}</span>
+              <div v-if="t.run_closed_at" style="color:#7f93ab;font-size:0.72rem">{{ t.run_closed_at }}</div>
+            </td>
             <td><span class="tag shadow">{{ t.grade }}</span></td>
-            <td><button class="btn secondary" @click="promote(t.id)">升正</button></td>
+            <td>
+              <span v-if="t.can_promote" class="tag ok">可升正</span>
+              <span v-if="!t.can_promote" class="tag bad" :title="t.promote_blocked">{{ t.promote_blocked || '未结批禁升正' }}</span>
+            </td>
+            <td>
+              <button class="btn secondary" :disabled="!t.can_promote" :title="promoteTitle(t)" @click="promote(t.id)">升正</button>
+            </td>
           </tr>
         </tbody>
       </table>
